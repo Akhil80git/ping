@@ -1,0 +1,6 @@
+{
+  "name": "RenderPulse — 24/7 Keep-Alive & Screenshot Monitor",
+  "description": "Server-side 24/7 URL keep-alive pinger and scheduled headless browser screenshot monitor for Render and backend services.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
