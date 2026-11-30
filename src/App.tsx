@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   Camera,
@@ -25,13 +25,81 @@ import type {
   UpdateMonitorPayload,
 } from './types';
 import {
+  applyPingOutcome,
+  applyScreenshotOutcome,
+  createBrowserMonitor,
+  deleteBrowserMonitor,
+  deleteBrowserScreenshot,
+  loadBrowserStore,
+  runBrowserPing,
+  runBrowserScreenshot,
+  saveBrowserStore,
+  updateBrowserMonitor,
+} from './utils/browserRunner';
+import {
   formatDurationMs,
   formatIntervalLabel,
   formatRelativeCountdown,
   formatRelativePast,
 } from './utils/format';
 
+const BACKEND_URL_KEY = 'renderpulse_backend_url';
+
+function normalizeBackendBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+async function safeFetchJson<T>(
+  url: string,
+  init?: RequestInit,
+): Promise<{ ok: boolean; status: number; data: T | null; isJson: boolean }> {
+  const res = await fetch(url, init);
+  const contentType = res.headers.get('content-type') || '';
+  const text = await res.text();
+  if (!text.trim()) {
+    return { ok: res.ok, status: res.status, data: null, isJson: false };
+  }
+  if (!contentType.includes('application/json') && !text.trim().startsWith('{') && !text.trim().startsWith('[')) {
+    return { ok: res.ok, status: res.status, data: null, isJson: false };
+  }
+  try {
+    return { ok: res.ok, status: res.status, data: JSON.parse(text) as T, isJson: true };
+  } catch {
+    return { ok: res.ok, status: res.status, data: null, isJson: false };
+  }
+}
+
+function resolveShotUrls(monitors: Monitor[], backendBase: string): Monitor[] {
+  if (!backendBase) return monitors;
+  return monitors.map((m) => ({
+    ...m,
+    screenshots: m.screenshots.map((s) => ({
+      ...s,
+      urlPath: s.urlPath.startsWith('/') ? `${backendBase}${s.urlPath}` : s.urlPath,
+    })),
+  }));
+}
+
 export default function App() {
+  const [backendUrl, setBackendUrl] = useState<string>(() => {
+    try {
+      return normalizeBackendBaseUrl(localStorage.getItem(BACKEND_URL_KEY) || '');
+    } catch {
+      return '';
+    }
+  });
+  const [mode, setMode] = useState<'server' | 'browser'>('server');
+
   const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [runnerInfo, setRunnerInfo] = useState<RunnerInfo | null>(null);
@@ -42,7 +110,7 @@ export default function App() {
   const [selectedMonitorId, setSelectedMonitorId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
 
-  // Quick-add bar state for fast 1-step entry when landing on the dashboard
+  // Quick-add bar state
   const [quickUrl, setQuickUrl] = useState('');
   const [quickPingMins, setQuickPingMins] = useState(10);
   const [quickShotMins, setQuickShotMins] = useState(15);
@@ -55,36 +123,70 @@ export default function App() {
 
   // Live 1s clock for countdown timers
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const browserRunningRef = useRef<Set<string>>(new Set());
+
+  const apiBase = backendUrl || '';
+
+  const syncFromBrowserStore = useCallback(() => {
+    const store = loadBrowserStore();
+    setMonitors(store.monitors);
+    setLogs(store.logs);
+    setSelectedMonitorId((prev) => {
+      if (prev && store.monitors.some((m) => m.id === prev)) return prev;
+      return store.monitors[0]?.id ?? null;
+    });
+  }, []);
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      const result = await safeFetchJson<DashboardState>(`${apiBase}/api/state`);
+      if (result.ok && result.isJson && result.data) {
+        setMode('server');
+        setMonitors(resolveShotUrls(result.data.monitors, apiBase));
+        setLogs(result.data.logs);
+        setRunnerInfo(result.data.runnerInfo);
+        setFetchError(null);
+        setSelectedMonitorId((prev) => {
+          if (prev && result.data!.monitors.some((m) => m.id === prev)) return prev;
+          return result.data!.monitors[0]?.id ?? null;
+        });
+        return;
       }
-      const data = (await res.json()) as DashboardState;
-      setMonitors(data.monitors);
-      setLogs(data.logs);
-      setRunnerInfo(data.runnerInfo);
-      setFetchError(null);
-      setSelectedMonitorId((prev) => {
-        if (prev && data.monitors.some((m) => m.id === prev)) return prev;
-        return data.monitors[0]?.id ?? null;
-      });
+
+      // If no backend URL is explicitly configured and same-origin returns 404/HTML (e.g. Netlify static deploy),
+      // fall back seamlessly into Browser Mode without scary 404 error banners.
+      if (!apiBase && (result.status === 404 || !result.isJson)) {
+        setMode('browser');
+        setRunnerInfo(null);
+        setFetchError(null);
+        syncFromBrowserStore();
+        return;
+      }
+
+      setFetchError(`Backend returned HTTP ${result.status}`);
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : 'Unable to reach monitor server.');
+      if (!apiBase) {
+        setMode('browser');
+        setRunnerInfo(null);
+        setFetchError(null);
+        syncFromBrowserStore();
+      } else {
+        setFetchError(err instanceof Error ? err.message : 'Unable to reach remote backend server.');
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [apiBase, syncFromBrowserStore]);
 
   useEffect(() => {
     void fetchState();
     const poll = setInterval(() => {
-      void fetchState();
+      if (mode === 'server') {
+        void fetchState();
+      }
     }, 3000);
     return () => clearInterval(poll);
-  }, [fetchState]);
+  }, [fetchState, mode]);
 
   useEffect(() => {
     const ticker = setInterval(() => {
@@ -93,26 +195,155 @@ export default function App() {
     return () => clearInterval(ticker);
   }, []);
 
+  const executeBrowserPing = useCallback(
+    async (id: string) => {
+      const key = `ping:${id}`;
+      if (browserRunningRef.current.has(key)) return;
+      const store = loadBrowserStore();
+      const target = store.monitors.find((m) => m.id === id);
+      if (!target) return;
+
+      browserRunningRef.current.add(key);
+      store.monitors = store.monitors.map((m) => (m.id === id ? { ...m, isRunningPing: true } : m));
+      saveBrowserStore(store);
+      syncFromBrowserStore();
+
+      try {
+        const outcome = await runBrowserPing(target.url);
+        const latest = loadBrowserStore();
+        applyPingOutcome(latest, id, outcome);
+        syncFromBrowserStore();
+      } finally {
+        browserRunningRef.current.delete(key);
+      }
+    },
+    [syncFromBrowserStore],
+  );
+
+  const executeBrowserScreenshot = useCallback(
+    async (id: string) => {
+      const key = `shot:${id}`;
+      if (browserRunningRef.current.has(key)) return;
+      const store = loadBrowserStore();
+      const target = store.monitors.find((m) => m.id === id);
+      if (!target) return;
+
+      browserRunningRef.current.add(key);
+      store.monitors = store.monitors.map((m) => (m.id === id ? { ...m, isRunningScreenshot: true } : m));
+      saveBrowserStore(store);
+      syncFromBrowserStore();
+
+      try {
+        const outcome = await runBrowserScreenshot(target);
+        const latest = loadBrowserStore();
+        applyScreenshotOutcome(latest, id, outcome);
+        syncFromBrowserStore();
+      } finally {
+        browserRunningRef.current.delete(key);
+      }
+    },
+    [syncFromBrowserStore],
+  );
+
+  // Browser Mode 10s scheduler loop (for static Netlify hosting while tab is open)
+  useEffect(() => {
+    if (mode !== 'browser') return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const store = loadBrowserStore();
+      for (const m of store.monitors) {
+        if (!m.enabled) continue;
+        if (m.screenshotIntervalMinutes > 0 && m.nextScreenshotAt && now >= Date.parse(m.nextScreenshotAt)) {
+          void executeBrowserScreenshot(m.id);
+          continue;
+        }
+        if (m.pingIntervalMinutes > 0 && m.nextPingAt && now >= Date.parse(m.nextPingAt)) {
+          void executeBrowserPing(m.id);
+        }
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [mode, executeBrowserPing, executeBrowserScreenshot]);
+
+  const handleConnectBackend = useCallback(
+    async (rawUrl: string): Promise<{ ok: boolean; error?: string }> => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) {
+        try {
+          localStorage.removeItem(BACKEND_URL_KEY);
+        } catch {
+          // Ignore storage error
+        }
+        setBackendUrl('');
+        setLoading(true);
+        return { ok: true };
+      }
+
+      const normalized = normalizeBackendBaseUrl(trimmed);
+      if (!normalized) {
+        return { ok: false, error: 'Enter a valid http:// or https:// URL (e.g. https://my-runner.onrender.com).' };
+      }
+
+      try {
+        const check = await safeFetchJson<{ ok?: boolean; schedulerRunning?: boolean }>(`${normalized}/api/health`);
+        if (!check.ok || !check.isJson || !check.data?.ok) {
+          return {
+            ok: false,
+            error: `Endpoint did not return valid RenderPulse /api/health JSON (HTTP ${check.status}).`,
+          };
+        }
+        localStorage.setItem(BACKEND_URL_KEY, normalized);
+        setBackendUrl(normalized);
+        setMode('server');
+        setLoading(true);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to reach backend /api/health endpoint.',
+        };
+      }
+    },
+    [],
+  );
+
   const handleCreateMonitor = useCallback(
     async (payload: CreateMonitorPayload): Promise<{ ok: boolean; error?: string }> => {
+      if (mode === 'browser') {
+        const store = loadBrowserStore();
+        const res = createBrowserMonitor(store, payload);
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+        setSelectedMonitorId(res.monitor.id);
+        syncFromBrowserStore();
+        if (payload.runImmediately !== false) {
+          if (res.monitor.screenshotIntervalMinutes > 0) {
+            void executeBrowserScreenshot(res.monitor.id);
+          } else if (res.monitor.pingIntervalMinutes > 0) {
+            void executeBrowserPing(res.monitor.id);
+          }
+        }
+        return { ok: true };
+      }
+
       try {
-        const res = await fetch('/api/monitors', {
+        const res = await safeFetchJson<{ monitor?: Monitor; error?: string }>(`${apiBase}/api/monitors`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        const data = (await res.json()) as { monitor?: Monitor; error?: string };
-        if (!res.ok || !data.monitor) {
-          return { ok: false, error: data.error || 'Failed to add monitor.' };
+        if (!res.ok || !res.data?.monitor) {
+          return { ok: false, error: res.data?.error || `Failed to add monitor (HTTP ${res.status}).` };
         }
-        setSelectedMonitorId(data.monitor.id);
+        setSelectedMonitorId(res.data.monitor.id);
         await fetchState();
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
       }
     },
-    [fetchState],
+    [apiBase, executeBrowserPing, executeBrowserScreenshot, fetchState, mode, syncFromBrowserStore],
   );
 
   const handleQuickAdd = async (e: FormEvent) => {
@@ -138,54 +369,78 @@ export default function App() {
 
   const handleUpdateMonitor = useCallback(
     async (id: string, payload: UpdateMonitorPayload) => {
-      await fetch(`/api/monitors/${encodeURIComponent(id)}`, {
+      if (mode === 'browser') {
+        updateBrowserMonitor(loadBrowserStore(), id, payload);
+        syncFromBrowserStore();
+        return;
+      }
+      await safeFetchJson(`${apiBase}/api/monitors/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       await fetchState();
     },
-    [fetchState],
+    [apiBase, fetchState, mode, syncFromBrowserStore],
   );
 
   const handleDeleteMonitor = useCallback(
     async (id: string) => {
-      await fetch(`/api/monitors/${encodeURIComponent(id)}`, {
+      if (mode === 'browser') {
+        deleteBrowserMonitor(loadBrowserStore(), id);
+        syncFromBrowserStore();
+        return;
+      }
+      await safeFetchJson(`${apiBase}/api/monitors/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       await fetchState();
     },
-    [fetchState],
+    [apiBase, fetchState, mode, syncFromBrowserStore],
   );
 
   const handlePingNow = useCallback(
     async (id: string) => {
-      await fetch(`/api/monitors/${encodeURIComponent(id)}/ping`, {
+      if (mode === 'browser') {
+        await executeBrowserPing(id);
+        return;
+      }
+      await safeFetchJson(`${apiBase}/api/monitors/${encodeURIComponent(id)}/ping`, {
         method: 'POST',
       });
       await fetchState();
     },
-    [fetchState],
+    [apiBase, executeBrowserPing, fetchState, mode],
   );
 
   const handleCaptureNow = useCallback(
     async (id: string) => {
-      await fetch(`/api/monitors/${encodeURIComponent(id)}/screenshot`, {
+      if (mode === 'browser') {
+        await executeBrowserScreenshot(id);
+        return;
+      }
+      await safeFetchJson(`${apiBase}/api/monitors/${encodeURIComponent(id)}/screenshot`, {
         method: 'POST',
       });
       await fetchState();
     },
-    [fetchState],
+    [apiBase, executeBrowserScreenshot, fetchState, mode],
   );
 
   const handleDeleteScreenshot = useCallback(
     async (monitorId: string, shotId: string) => {
-      await fetch(`/api/screenshots/${encodeURIComponent(monitorId)}/${encodeURIComponent(shotId)}`, {
-        method: 'DELETE',
-      });
+      if (mode === 'browser') {
+        deleteBrowserScreenshot(loadBrowserStore(), monitorId, shotId);
+        syncFromBrowserStore();
+        return;
+      }
+      await safeFetchJson(
+        `${apiBase}/api/screenshots/${encodeURIComponent(monitorId)}/${encodeURIComponent(shotId)}`,
+        { method: 'DELETE' },
+      );
       await fetchState();
     },
-    [fetchState],
+    [apiBase, fetchState, mode, syncFromBrowserStore],
   );
 
   const handleOpenLightbox = useCallback((shots: ScreenshotRecord[], index: number) => {
@@ -219,8 +474,30 @@ export default function App() {
 
       <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 py-6 space-y-6">
         {fetchError && (
-          <div className="px-4 py-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl">
-            Connection warning: {fetchError}
+          <div className="px-4 py-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl flex items-center justify-between gap-4">
+            <span>Connection warning: {fetchError}</span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('setup')}
+              className="text-xs font-semibold underline shrink-0"
+            >
+              Check Runner Setup
+            </button>
+          </div>
+        )}
+
+        {mode === 'browser' && !fetchError && activeTab !== 'setup' && (
+          <div className="px-4 py-3 text-xs sm:text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span>
+              <strong>Browser Mode (Static Host):</strong> Pings and screenshots work while this tab is open. Connect a Node backend for background execution after closing your browser.
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('setup')}
+              className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+            >
+              Connect 24/7 Backend
+            </button>
           </div>
         )}
 
@@ -233,8 +510,9 @@ export default function App() {
                   Keep Render &amp; Backend URLs Awake 24/7
                 </h1>
                 <p className="text-sm text-slate-500 mt-1">
-                  Enter any URL and set your ping and screenshot intervals. The server runs your schedule continuously
-                  even after you close this page.
+                  {mode === 'server'
+                    ? 'Enter any URL and set your ping and screenshot intervals. The server runs your schedule continuously even after you close this page.'
+                    : 'Enter any Render or backend URL and set your ping and screenshot intervals to keep it awake and capture live page snapshots.'}
                 </p>
               </div>
 
@@ -345,7 +623,7 @@ export default function App() {
           <>
             {loading ? (
               <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
-                Loading server-side monitors...
+                Connecting to monitor runner...
               </div>
             ) : monitors.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
@@ -506,7 +784,13 @@ export default function App() {
         {activeTab === 'logs' && <ActivityLogView logs={logs} />}
 
         {activeTab === 'setup' && (
-          <RunnerSetupView runnerInfo={runnerInfo} activeMonitorCount={summaryStats.activeCount} />
+          <RunnerSetupView
+            mode={mode}
+            backendUrl={backendUrl}
+            runnerInfo={runnerInfo}
+            activeMonitorCount={summaryStats.activeCount}
+            onConnectBackend={handleConnectBackend}
+          />
         )}
       </main>
 

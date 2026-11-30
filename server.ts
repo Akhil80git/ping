@@ -14,6 +14,18 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
+  // Allow cross-origin requests from static frontends (e.g. Netlify) to /api/*
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   const runner = new MonitorRunner();
   runner.start();
 
@@ -119,6 +131,10 @@ async function startServer() {
       return;
     }
     res.json({ ok: true });
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   if (!isProduction) {
